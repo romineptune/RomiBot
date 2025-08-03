@@ -1,7 +1,11 @@
-# src/telegram_bot.py
+"""
+Path: src/telegram_bot.py
+"""
+
 import os
 import tempfile
 import asyncio
+from collections import Counter
 
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
@@ -24,7 +28,6 @@ class TelegramBot:
         if self.speech is not None:
             self.app.add_handler(MessageHandler(filters.VOICE, self.on_voice))
 
-
     async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             "Enviame texto o una nota de voz.\n"
@@ -32,14 +35,35 @@ class TelegramBot:
             "- Voz: primero transcribo (Whisper), luego analizo con SpaCy."
         )
 
-    # --------- Método reutilizable (negocio) ---------
     async def _analyze_and_reply(self, update: Update, text):
         rows = self.nlp.analyze(text)
+
+        # 1) Respuesta detallada token→lemma|POS
         lines = [f"- {t} → {l} | {p}" for t, l, p in rows][:80]
-        msg = "\n".join(lines)
+        msg = "\n".join(lines) or "(sin tokens)"
         await update.message.reply_text(msg[: self.MAX_MSG])
 
-    # --------- Handlers ---------
+        # 2) Segunda respuesta: conteos
+        total = len(rows)
+        pos_counts = Counter(p for _, _, p in rows)
+        lemma_counts = Counter((l or "").lower() for _, l, _ in rows if (l or "").strip())
+
+        pos_lines = [f"- {pos}: {cnt}" for pos, cnt in pos_counts.most_common()]
+        lemma_lines = [f"- {lemma}: {cnt}" for lemma, cnt in lemma_counts.most_common(20)]
+
+        summary_parts = [
+            "📊 Conteos",
+            f"Total de tokens: {total}",
+            "",
+            "Por POS:",
+            *(pos_lines if pos_lines else ["(sin POS detectados)"]),
+            "",
+            "Top 20 lemas:",
+            *(lemma_lines if lemma_lines else ["(sin lemas)"]),
+        ]
+        summary = "\n".join(summary_parts)
+        await update.message.reply_text(summary[: self.MAX_MSG])
+
     async def on_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         text = update.message.text
         await self._analyze_and_reply(update, text)
@@ -69,8 +93,7 @@ class TelegramBot:
             except Exception:
                 pass
 
-            # 2) Transcribir
-            #    Si tenés un lock: text = await self._transcribe_with_lock(ogg_path)
+            # 2) Transcribir (si tenés lock, usá: await self._transcribe_with_lock(ogg_path))
             try:
                 text = await asyncio.to_thread(self.speech.transcribe, ogg_path)
             except Exception as e:
@@ -144,10 +167,38 @@ class TelegramBot:
     def run_polling(self):
         print("Bot corriendo con polling…")
         try:
-            self.app.run_polling()
+            # Desactivamos el manejo de señales interno para capturar Ctrl+C nosotros.
+            # close_loop=False evita que PTB cierre el loop antes de nuestro finally en algunos entornos.
+            self.app.run_polling(stop_signals=None, close_loop=False)
+        except KeyboardInterrupt:
+            print("\n🛑 Interrupción recibida (Ctrl+C). Cerrando gracefully…")
+            try:
+                # Hacemos un shutdown ordenado del Application
+                asyncio.run(self._graceful_shutdown())
+            except RuntimeError:
+                # Si ya no hay loop disponible, ignoramos.
+                pass
+            print("✅ Bot detenido correctamente.")
         except InvalidToken:
             print("❌ BOT_TOKEN inválido o mal formateado.")
             print("   - Verificá que tenga un solo ':' (p. ej., 123456789:ABCDEF...).")
             print("   - Si persiste, regeneralo con @BotFather y pegalo de nuevo.")
         except Exception as e:
             print(f"⚠️ Error al iniciar el bot: {e}")
+            try:
+                asyncio.run(self._graceful_shutdown())
+            except Exception:
+                pass
+
+    async def _graceful_shutdown(self):
+        """
+        Detiene y apaga el Application de forma ordenada.
+        """
+        try:
+            await self.app.stop()
+        except Exception:
+            pass
+        try:
+            await self.app.shutdown()
+        except Exception:
+            pass
